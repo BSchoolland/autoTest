@@ -1,0 +1,6 @@
+pyautogui
+Pillow
+easyocr
+python-dotenv
+instructor
+pydantic

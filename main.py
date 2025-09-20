@@ -1,25 +1,331 @@
 import os
+import shutil
 from typing import Literal, Optional, Tuple
+import base64
+import pytesseract
+import threading
 
 from dotenv import load_dotenv
 load_dotenv()
 
 import pyautogui
-from PIL import Image
-import pytesseract
+from PIL import Image, ImageTk
 import time
-
-# Optional: let users set a custom tesseract path via env var
-_tess_cmd = os.environ.get("TESSERACT_CMD")
-if _tess_cmd:
-    pytesseract.pytesseract.tesseract_cmd = _tess_cmd
+import tkinter as tk
+import numpy as np
+from pynput import keyboard
 
 pyautogui.FAILSAFE = True
+
+"""
+On-Demand Button Image Capture System
+
+This script captures button images only when they're actually needed, not at startup.
+
+Usage:
+- Button images are captured automatically when first used (e.g., when clicking check button)
+- The system will prompt you to click on the button when it's needed and doesn't exist yet
+- Subsequent uses will use the saved button images from the buttons/ directory
+- Reset images: Run with --reset-images flag to clear existing images and re-capture them when needed
+
+The system uses a highlighting overlay similar to the region selector to help you click on the correct buttons.
+
+OCR Improvements:
+- All OCR operations now exclude the left and right 25% of the screen by default
+- This prevents interference from sidebars, menus, and other edge UI elements
+- For AI analysis, screenshots also exclude side margins to focus on main content
+"""
+
+# EasyOCR fallback (optional)
+try:
+    import easyocr
+    EASYOCR_AVAILABLE = True
+    easyocr_reader = easyocr.Reader(['en'])
+except ImportError:
+    EASYOCR_AVAILABLE = False
+    easyocr_reader = None
 
 
 def _normalize_text(s: str, case_sensitive: bool) -> str:
     text = " ".join(s.split())
     return text if case_sensitive else text.lower()
+
+
+class ButtonCapture:
+    def __init__(self, button_name: str):
+        self.button_name = button_name
+        self._start_pos: Optional[Tuple[int, int]] = None
+        self._end_pos: Optional[Tuple[int, int]] = None
+        self._done = threading.Event()
+        self._skipped = False
+
+    def capture(self) -> Image.Image:
+        print(f"\nCapture {self.button_name}: Click and drag with LEFT mouse button over the desired area.")
+        print("Release the button to confirm the region.")
+        print("Press SPACE to skip (assume button not found) or ESC for emergency exit.")
+
+        rect_id = None
+        self._skipped = False
+
+        # Keyboard handler
+        def on_press(key):
+            try:
+                if key == keyboard.Key.space:
+                    print(f"\nSPACE pressed - skipping {self.button_name} capture")
+                    self._skipped = True
+                    try:
+                        root.destroy()
+                    except:
+                        pass
+                    return False  # Stop listener
+                elif key == keyboard.Key.esc:
+                    print("\nESC pressed - emergency exit")
+                    try:
+                        root.destroy()
+                    except:
+                        pass
+                    import os
+                    os._exit(1)
+            except Exception as e:
+                print(f"Keyboard error: {e}")
+
+        # Start keyboard listener
+        listener = keyboard.Listener(on_press=on_press)
+        listener.start()
+
+        def on_button_press(event):
+            self._start_pos = (event.x_root, event.y_root)
+
+        def on_motion(event):
+            nonlocal rect_id
+            if not self._start_pos:
+                return
+            x1, y1 = self._start_pos
+            x2, y2 = event.x_root, event.y_root
+            left = min(x1, x2)
+            top = min(y1, y2)
+            right = max(x1, x2)
+            bottom = max(y1, y2)
+            if rect_id is not None:
+                canvas.delete(rect_id)
+            rect_id = canvas.create_rectangle(
+                left - x_offset,
+                top - y_offset,
+                right - x_offset,
+                bottom - y_offset,
+                outline="#00e0ff",
+                width=2,
+                fill="#00e0ff",
+                stipple="gray50"
+            )
+
+        def on_button_release(event):
+            self._end_pos = (event.x_root, event.y_root)
+            root.after(10, root.destroy)
+
+        # Create fullscreen, semi-transparent overlay using Tkinter
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            root.attributes("-fullscreen", True)
+        except Exception:
+            pass
+        root.overrideredirect(True)
+        # Measure screen and place at 0,0
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        root.geometry(f"{screen_w}x{screen_h}+0+0")
+        # Avoid relying on global window alpha (often unsupported on some Linux WMs).
+
+        # Canvas to draw selection rectangle
+        canvas = tk.Canvas(root, bg="black", highlightthickness=0, bd=0)
+        canvas.pack(fill=tk.BOTH, expand=True)
+
+        # Draw a live screenshot as the background to simulate transparency
+        screenshot_img = pyautogui.screenshot()
+        try:
+            bg_photo = ImageTk.PhotoImage(screenshot_img)
+            # Keep a reference to prevent garbage collection
+            self._bg_photo = bg_photo
+            canvas.create_image(0, 0, anchor="nw", image=bg_photo)
+        except tk.TclError as e:
+            if "application has been destroyed" in str(e):
+                print(f"\nTkinter destroyed during setup - exiting capture for {self.button_name}")
+                return None
+            else:
+                raise
+
+        # In some window managers, window origin may not be 0,0. Track actual offsets.
+        try:
+            root.update_idletasks()
+            x_offset = root.winfo_rootx()
+            y_offset = root.winfo_rooty()
+        except tk.TclError as e:
+            if "application has been destroyed" in str(e):
+                print(f"\nTkinter destroyed during setup - exiting capture for {self.button_name}")
+                return None
+            else:
+                raise
+
+        # Emergency exit handler
+        def emergency_exit(event=None):
+            print("\nEMERGENCY EXIT: Escape key pressed - terminating program")
+            try:
+                root.destroy()
+            except:
+                pass
+            import sys
+            import os
+            os._exit(1)  # Force exit even if threads are stuck
+
+        # Instruction label (non-intrusive)
+        try:
+            label = canvas.create_text(
+                20,
+                20,
+                anchor="nw",
+                text=f"Capturing {self.button_name}: click-drag-release\nPress SPACE to skip or ESC for EMERGENCY EXIT",
+                fill="#ffffff"
+            )
+        except tk.TclError as e:
+            if "application has been destroyed" in str(e):
+                print(f"\nTkinter destroyed during setup - exiting capture for {self.button_name}")
+                return None
+            else:
+                raise
+
+        # Bind mouse events to the overlay
+        try:
+            root.bind("<ButtonPress-1>", on_button_press)
+            root.bind("<B1-Motion>", on_motion)
+            root.bind("<ButtonRelease-1>", on_button_release)
+            
+            # Emergency escape binding - works even if window is stuck
+            root.bind("<Escape>", emergency_exit)
+            root.bind("<KeyPress-Escape>", emergency_exit)
+            root.focus_set()  # Ensure window can receive keyboard events
+
+            root.deiconify()
+            root.mainloop()
+        except tk.TclError as e:
+            if "application has been destroyed" in str(e):
+                print(f"\nTkinter destroyed during event setup - exiting capture for {self.button_name}")
+                return None
+            else:
+                raise
+
+        # Check if capture was skipped via space bar
+        if self._skipped:
+            raise RuntimeError(f"Button capture skipped for {self.button_name} (SPACE pressed)")
+
+        if not self._start_pos or not self._end_pos:
+            raise RuntimeError("Button capture failed. Start or end position missing.")
+
+        x1, y1 = self._start_pos
+        x2, y2 = self._end_pos
+        left = min(x1, x2)
+        top = min(y1, y2)
+        width = abs(x2 - x1)
+        height = abs(y2 - y1)
+        if width == 0 or height == 0:
+            raise RuntimeError("Selected region has zero width or height. Please try again.")
+        time.sleep(1)
+        # Take screenshot of the selected region
+        screenshot = pyautogui.screenshot(region=(left, top, width, height))
+        return screenshot
+
+
+def get_button_image_path(button_name: str, reset_images: bool = False) -> Optional[str]:
+    """
+    Get the path to a button image, capturing it if it doesn't exist or if reset is requested.
+
+    Args:
+        button_name: Name of the button (e.g., 'check', 'continue_green')
+        reset_images: If True, force re-capture of the image
+
+    Returns:
+        Path to the button image file, or None if button not found
+    """
+    buttons_dir = os.path.join(os.path.dirname(__file__), "buttons")
+    image_path = os.path.join(buttons_dir, f"{button_name}.png")
+
+    if reset_images or not os.path.exists(image_path):
+        print(f"\n{'='*50}")
+        print(f"{'Re-capturing' if reset_images else 'Capturing'} button image for: {button_name}")
+        print(f"{'='*50}")
+
+        # Wait for user to be ready
+        if not reset_images:
+            print("Please ensure the button is visible on screen.")
+            print("You will see a semi-transparent overlay showing your screen.")
+            print("Click and drag to capture the button area.")
+            print("Press SPACE to skip (if button not found) or ESC for emergency exit.")
+            time.sleep(2)
+
+        try:
+            capturer = ButtonCapture(button_name)
+            button_image = capturer.capture()
+
+            # Check if capture was cancelled due to Tkinter destruction
+            if button_image is None:
+                print(f"✗ Capture cancelled for {button_name} due to window destruction")
+                if not os.path.exists(image_path):
+                    print(f"Button {button_name} not found on screen - returning None")
+                    return None
+                else:
+                    print(f"Using existing image for {button_name}")
+                    return image_path
+
+            # Ensure buttons directory exists
+            os.makedirs(buttons_dir, exist_ok=True)
+            # Save the captured image
+            button_image.save(image_path)
+            print(f"✓ Successfully saved button image to: {image_path}")
+
+        except Exception as e:
+            error_msg = str(e)
+            # Check if this was a skip (space bar pressed)
+            if "capture skipped" in error_msg and "SPACE pressed" in error_msg:
+                print(f"✓ Skipped capturing {button_name} (button assumed not found)")
+                # If no existing image, return None to indicate button not found
+                if not os.path.exists(image_path):
+                    print(f"Button {button_name} not found on screen - returning None")
+                    return None
+                else:
+                    print(f"Using existing image for {button_name}")
+            else:
+                print(f"✗ Failed to capture {button_name}: {e}")
+                # If capture fails and no existing image, return None instead of raising
+                if not os.path.exists(image_path):
+                    print(f"Button {button_name} not found on screen - returning None")
+                    return None
+                else:
+                    print(f"Using existing image for {button_name}")
+
+    return image_path
+
+
+def ensure_button_image(button_name: str) -> Optional[str]:
+    """
+    Ensure a button image exists, capturing it if necessary.
+    This should be called when a button is actually needed.
+
+    Args:
+        button_name: Name of the button to ensure exists
+
+    Returns:
+        Path to the button image file, or None if button not found
+    """
+    return get_button_image_path(button_name, get_reset_flag())
+
+
+def get_reset_flag() -> bool:
+    """
+    Check if the --reset-images command line argument is provided.
+    """
+    import sys
+    return "--reset-images" in sys.argv
 
 
 def clickText(
@@ -30,45 +336,79 @@ def clickText(
 ) -> bool:
     """
     OCR the screen to find the lowest occurrence of `text` in the bottom region and click it.
+    Uses Tesseract for longer text and EasyOCR as a fallback for short/symbol text.
 
-    - text: phrase to search (e.g., "Hello world")
-    - region: optional (left, top, width, height) to restrict the screenshot
-    - case_sensitive: match case if True; default False
-    - bottom_fraction: fraction of the screen height to consider as the bottom region (default 0.25)
-
-    Returns True if clicked, else False.
+    By default, excludes the left and right 25% of the screen to avoid sidebar interference.
     """
+    # If no region specified, use center 50% of screen (avoiding left/right 25%)
+    if region is None:
+        screen_width, screen_height = pyautogui.size()
+        left_margin = int(screen_width * 0.25)
+        right_margin = int(screen_width * 0.25)
+        center_width = screen_width - left_margin - right_margin
+        region = (left_margin, 0, center_width, screen_height)
+
     screenshot = pyautogui.screenshot(region=region)
     gray = screenshot.convert("L")
-    # Upscale to improve OCR accuracy (same as get_page_content)
+
+    # Upscale to improve OCR accuracy
     cw, ch = gray.size
     gray = gray.resize((cw * 2, ch * 2), resample=Image.LANCZOS)
 
-    data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
-
-    words = data.get("text", [])
-    xs = data.get("left", [])
-    ys = data.get("top", [])
-    ws = data.get("width", [])
-    hs = data.get("height", [])
+    # ---------- Pass 1: Normal Tesseract (for longer words) ----------
+    config_normal = r'--oem 3 --psm 6'
+    data = pytesseract.image_to_data(gray, config=config_normal, output_type=pytesseract.Output.DICT)
 
     entries = []
-    for i, w in enumerate(words):
+    for i, w in enumerate(data.get("text", [])):
         if not w or str(w).strip() == "":
             continue
         entries.append(
             {
                 "text": str(w),
-                "left": xs[i],
-                "top": ys[i],
-                "width": ws[i],
-                "height": hs[i],
+                "left": data["left"][i],
+                "top": data["top"][i],
+                "width": data["width"][i],
+                "height": data["height"][i],
             }
         )
+
+    # ---------- Pass 2: Symbol-focused OCR (for single chars) ----------
+    if not entries or len(text.strip()) <= 2:
+        config_symbols = r'--oem 3 --psm 13 -c tessedit_char_whitelist=<>/{}[]()'
+        data_sym = pytesseract.image_to_data(gray, config=config_symbols, output_type=pytesseract.Output.DICT)
+        for i, w in enumerate(data_sym.get("text", [])):
+            if not w or str(w).strip() == "":
+                continue
+            entries.append(
+                {
+                    "text": str(w),
+                    "left": data_sym["left"][i],
+                    "top": data_sym["top"][i],
+                    "width": data_sym["width"][i],
+                    "height": data_sym["height"][i],
+                }
+            )
+
+    # ---------- Pass 3: EasyOCR fallback ----------
+    if not entries and EASYOCR_AVAILABLE:
+        result = easyocr_reader.readtext(np.array(gray))
+        for (bbox, word, prob) in result:
+            (x0, y0), (_, _), (x1, y1), (_, _) = bbox
+            entries.append(
+                {
+                    "text": word,
+                    "left": int(x0),
+                    "top": int(y0),
+                    "width": int(x1 - x0),
+                    "height": int(y1 - y0),
+                }
+            )
 
     if not entries:
         return False
 
+    # ---------- Match search tokens ----------
     search_tokens = [t for t in _normalize_text(text, case_sensitive).split(" ") if t]
     if not search_tokens:
         return False
@@ -79,9 +419,7 @@ def clickText(
     m = len(search_tokens)
     candidates = []
 
-    # Determine the bottom region threshold
     img_height = gray.height
-    region_top = 0
     if region is not None:
         _, region_top, _, region_height = region
         img_height = region_height if region_height else gray.height
@@ -106,8 +444,6 @@ def clickText(
         right = max(entries[i]["left"] + entries[i]["width"] for i in range(start, end + 1))
         bottom = max(entries[i]["top"] + entries[i]["height"] for i in range(start, end + 1))
 
-        # Only consider answers in the bottom region
-        # If region is set, top/bottom are relative to region; otherwise, to full screen
         rel_bottom = bottom
         if region is not None:
             rel_bottom = bottom
@@ -117,10 +453,9 @@ def clickText(
     if not candidates:
         return False
 
-    # Pick the lowest candidate (greatest bottom value)
-    best = max(candidates, key=lambda x: x[0])
+    # Pick the lowest candidate
+    _, left, top, right, bottom = max(candidates, key=lambda x: x[0])
 
-    _, left, top, right, bottom = best
     cx = (left + right) // 2
     cy = (top + bottom) // 2
 
@@ -168,23 +503,55 @@ def clickImage(
 
     pyautogui.click(pt)
     return True
-check_path = os.path.join(os.path.dirname(__file__), "buttons", "check.png")
-continue_green_path = os.path.join(os.path.dirname(__file__), "buttons", "continue_green.png")
-continue_path = os.path.join(os.path.dirname(__file__), "buttons", "continue.png")
-blankA_path = os.path.join(os.path.dirname(__file__), "buttons", "blankA_normal.png")
-blankB_path = os.path.join(os.path.dirname(__file__), "buttons", "blankB_normal.png")
+def get_check_path() -> Optional[str]:
+    """Get the path to the check button image, capturing it if needed."""
+    return ensure_button_image("check")
 
-def click_continue_while_exists(path: str) -> bool:
+def get_continue_green_path() -> Optional[str]:
+    """Get the path to the continue green button image, capturing it if needed."""
+    return ensure_button_image("continue_green")
+
+def get_blankA_path() -> Optional[str]:
+    """Get the path to the blankA button image, capturing it if needed."""
+    return ensure_button_image("blankA_normal")
+
+def get_blankB_path() -> Optional[str]:
+    """Get the path to the blankB button image, capturing it if needed."""
+    return ensure_button_image("blankB_normal")
+
+def get_check_greyed_out_path() -> Optional[str]:
+    """Get the path to the greyed-out check button image, capturing it if needed."""
+    return ensure_button_image("check_greyed_out")
+
+def click_continue_while_exists(path: Optional[str]) -> bool:
     """
-    Click the continue button while it exists.
+    Click the continue button once every 0.75s until the greyed-out Check appears.
+    If path is None, assume no continue button is available.
     """
-    found = True
+    if path is None:
+        print("No continue button available (button not found)")
+        return False
+
+    check_grey_path = get_check_greyed_out_path()
     is_at_least_one_continue_found = False
-    while found:
-        found = clickImage(path)
-        if found:
+
+    while True:
+        try:
+            if check_grey_path and pyautogui.locateOnScreen(check_grey_path) is not None:
+                print("Detected greyed-out Check; stopping continue clicks")
+                break
+        except Exception:
+            pass
+
+        clicked = clickImage(path)
+        if clicked:
             is_at_least_one_continue_found = True
-        print("Clicked continue" if found else "No continue found")
+            print("Clicked continue")
+        else:
+            print("No continue found (will retry)")
+
+        time.sleep(0.75)
+
     return is_at_least_one_continue_found
 
 def answer_text_question_and_continue(answer: str) -> bool:
@@ -193,12 +560,25 @@ def answer_text_question_and_continue(answer: str) -> bool:
     """
     ok = clickText(answer, bottom_fraction=0.25)
     print("Clicked answer" if ok else "Answer not found")
-    ok = clickImage(check_path)
-    print("Clicked check" if ok else "Check not found")
-    ok = clickImage(continue_green_path)
-    print("Clicked continue green" if ok else "Continue green not found")
-    # regular continue may now appear
-    ok2 = click_continue_while_exists(continue_path)
+    
+    check_path = get_check_path()
+    if check_path:
+        ok = clickImage(check_path)
+        print("Clicked check" if ok else "Check not found")
+    else:
+        print("Check button not available (skipped)")
+        ok = False
+    
+    continue_green_path = get_continue_green_path()
+    if continue_green_path:
+        ok = clickImage(continue_green_path)
+        print("Clicked continue green" if ok else "Continue green not found")
+    else:
+        print("Continue green button not available (skipped)")
+        ok = False
+    
+    # continue via green button until check is greyed
+    ok2 = click_continue_while_exists(get_continue_green_path())
     print("Clicked continue" if ok2 else "Continue not found, no problem though!")
     return ok
 
@@ -250,24 +630,38 @@ A paragraph text and a button
 ]
 
 # Extract it from natural language
-client = instructor.from_provider("ollama/devstral:latest")
+client = instructor.from_provider("openai/gpt-4.1-mini")
 
-def get_answer_with_ai(page_content: str) -> Answer:
+def get_answer_with_ai(image_bytes: bytes) -> Answer:
     """
-    Get the answer to the given question with AI.
+    Get the answer to the question shown in the image with AI.
     """
-    print(f"Getting answer with AI for:")
-    print(page_content)
+    # return Answer(answerType="clickAnswerText", clickAnswerText="test")
+    print("Getting answer with AI for image")
+
+    # Convert image bytes to base64
+    image_base64 = base64.b64encode(image_bytes).decode('utf-8')
+
     # Build examples string from the examples list
     examples_str = "\n\n".join([
         f"Question:\n{ex['question']}\nAnswer: {ex['answer']}" for ex in examples
     ])
     system_prompt = (
-        "You are able to answer questions that either require clicking the correct answer.  If providing a single answer, include the exact text for the answer as it appears on the screen, using the clickAnswerText tupe with no added punctuation or text formatting.  If an answer is INCORRECT, do NOT include it in orderedAnswers.  If only a single answer is correct, use clickAnswerText, not putInOrder.  If the task is to put several correct answers in the right order, use the putInOrder type and include the exact text for each answer as it appears on the screen, with no added punctuation or text formatting.  Include a short explanation of why you selected the answer you did.\n\nExamples:\n" + examples_str
+        "You are able to analyze images of questions and determine the correct answers. You need to look at the image provided and answer questions that either require clicking the correct answer. If providing a single answer, include the exact text for the answer as it appears on the screen, using the clickAnswerText field with no added punctuation or text formatting. If an answer is INCORRECT, do NOT include it in orderedAnswers. If only a single answer is correct, use clickAnswerText, not putInOrder. If the task is to put several correct answers in the right order, use the putInOrder type and include the exact text for each answer as it appears on the screen, with no added punctuation or text formatting. Include a short explanation of why you selected the answer you did.\n\nExamples:\n" + examples_str
     )
+
     return client.chat.completions.create(
         response_model=Answer,
-        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": f"/nothink Answer the following question: ```{page_content}```"}],
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Analyze this image and answer the question shown:"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}}
+                ]
+            }
+        ],
     )
 
 def click_answers_in_order(answers: list[str]) -> bool:
@@ -277,164 +671,51 @@ def click_answers_in_order(answers: list[str]) -> bool:
     for answer in answers:
         ok = clickText(answer, bottom_fraction=0.25)
         print("Clicked answer" if ok else "Answer not found")
-    ok = clickImage(check_path)
-    print("Clicked check" if ok else "Check not found")
-    ok = clickImage(continue_green_path)
-    print("Clicked continue green" if ok else "Continue green not found")
-    # regular continue may now appear
-    ok2 = click_continue_while_exists(continue_path)
+    
+    check_path = get_check_path()
+    if check_path:
+        ok = clickImage(check_path)
+        print("Clicked check" if ok else "Check not found")
+    else:
+        print("Check button not available (skipped)")
+        ok = False
+    
+    continue_green_path = get_continue_green_path()
+    if continue_green_path:
+        ok = clickImage(continue_green_path)
+        print("Clicked continue green" if ok else "Continue green not found")
+    else:
+        print("Continue green button not available (skipped)")
+        ok = False
+    
+    # continue via green button until check is greyed
+    ok2 = click_continue_while_exists(get_continue_green_path())
     print("Clicked continue" if ok2 else "Continue not found, no problem though!")
     return ok
     
 
-def get_page_content() -> str:
+def get_page_screenshot() -> bytes:
     """
-    Get the content of the current page.
+    Get a screenshot of the current page as bytes.
+    Excludes left and right 25% margins to avoid sidebar interference.
     """
     screenshot = pyautogui.screenshot()
     width, height = screenshot.size
+
+    # Exclude left and right 25% margins
+    left_margin = int(width * 0.25)
+    right_margin = int(width * 0.25)
+    center_width = width - left_margin - right_margin
+
     top_cut = int(height * 0.17)
     bottom_cut = int(height * 0.90)
-    cropped = screenshot.crop((0, top_cut, width, bottom_cut))
-    gray = cropped.convert("L")
-    # Upscale to improve OCR accuracy (factor 2)
-    cw, ch = gray.size
-    gray = gray.resize((cw * 2, ch * 2), resample=Image.LANCZOS)
+    cropped = screenshot.crop((left_margin, top_cut, left_margin + center_width, bottom_cut))
 
-    # OCR with positions (in upscaled-cropped coordinates)
-    data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
-
-    words = data.get("text", [])
-    lefts = data.get("left", [])
-    tops = data.get("top", [])
-    widths = data.get("width", [])
-    heights = data.get("height", [])
-    block_nums = data.get("block_num", [])
-    par_nums = data.get("par_num", [])
-    line_nums = data.get("line_num", [])
-
-    # Group words by (block, paragraph, line)
-    lines: dict[tuple[int, int, int], list[dict]] = {}
-    for i, w in enumerate(words):
-        if not w or str(w).strip() == "":
-            continue
-        key = (int(block_nums[i]), int(par_nums[i]), int(line_nums[i]))
-        lines.setdefault(key, []).append(
-            {
-                "text": str(w),
-                "left": int(lefts[i]),
-                "top": int(tops[i]),
-                "width": int(widths[i]),
-                "height": int(heights[i]),
-            }
-        )
-
-    # Sort words within each line by x position
-    for key in lines:
-        lines[key].sort(key=lambda e: e["left"]) 
-
-    # Detect blanks within the same cropped screen region, then map to upscaled-cropped coords
-    region = (0, top_cut, width, bottom_cut - top_cut)
-    blank_rects_screen = []
-    try:
-        for box in pyautogui.locateAllOnScreen(blankA_path, region=region):
-            blank_rects_screen.append(box)
-    except Exception:
-        pass
-    try:
-        for box in pyautogui.locateAllOnScreen(blankB_path, region=region):
-            blank_rects_screen.append(box)
-    except Exception:
-        pass
-
-    # Map screen -> cropped -> upscaled coords
-    blank_rects_upscaled = []
-    for box in blank_rects_screen:
-        # PyAutoGUI Box has left, top, width, height
-        b_left = int(box.left)
-        b_top = int(box.top)
-        b_w = int(box.width)
-        b_h = int(box.height)
-        # relative to cropped
-        rel_left = b_left  # since cropped x starts at 0
-        rel_top = b_top - top_cut
-        if rel_top < 0 or rel_top > (bottom_cut - top_cut):
-            continue
-        # upscale by factor 2
-        up_left = rel_left * 2
-        up_top = rel_top * 2
-        up_w = b_w * 2
-        up_h = b_h * 2
-        blank_rects_upscaled.append((up_left, up_top, up_w, up_h))
-
-    # For each blank, insert a __blank__ token before the nearest word on the same line (by y proximity; to the right of the blank)
-    insertions: dict[tuple[int, int, int], list[tuple[int, str]]] = {}
-    # Precompute line vertical spans
-    line_spans: dict[tuple[int, int, int], tuple[int, int]] = {}
-    for key, wlist in lines.items():
-        if not wlist:
-            continue
-        top_min = min(w["top"] for w in wlist)
-        bottom_max = max(w["top"] + w["height"] for w in wlist)
-        line_spans[key] = (top_min, bottom_max)
-
-    for (bx, by, bw, bh) in blank_rects_upscaled:
-        b_center_y = by + bh // 2
-        b_right = bx + bw
-        # pick best line by vertical proximity where it intersects
-        best_key = None
-        best_dist = None
-        for key, (ltop, lbot) in line_spans.items():
-            if b_center_y < ltop - bh // 2 or b_center_y > lbot + bh // 2:
-                # outside a reasonable band; still compute distance
-                dist = 0
-                if b_center_y < ltop:
-                    dist = ltop - b_center_y
-                elif b_center_y > lbot:
-                    dist = b_center_y - lbot
-            else:
-                dist = 0
-            if best_dist is None or dist < best_dist:
-                best_dist = dist
-                best_key = key
-        if best_key is None:
-            continue
-        wlist = lines.get(best_key, [])
-        if not wlist:
-            continue
-        # find first word whose center is to the right of the blank's right edge; else append at end
-        insert_idx = len(wlist)
-        best_dx = None
-        for idx, w in enumerate(wlist):
-            w_center_x = w["left"] + w["width"] // 2
-            if w_center_x >= b_right:
-                dx = w_center_x - b_right
-                if best_dx is None or dx < best_dx:
-                    best_dx = dx
-                    insert_idx = idx
-        insertions.setdefault(best_key, []).append((insert_idx, "__blank__"))
-
-    # Build final text with insertions
-    lines_text: list[str] = []
-    # maintain original ordering of lines by their top position
-    ordered_line_keys = sorted(lines.keys(), key=lambda k: (line_spans.get(k, (0, 0))[0], k))
-    for key in ordered_line_keys:
-        wlist = lines[key]
-        ins = sorted(insertions.get(key, []), key=lambda t: t[0])
-        out_tokens: list[str] = []
-        wi = 0
-        ii = 0
-        while wi <= len(wlist):
-            while ii < len(ins) and ins[ii][0] == wi:
-                out_tokens.append(ins[ii][1])
-                ii += 1
-            if wi == len(wlist):
-                break
-            out_tokens.append(wlist[wi]["text"])
-            wi += 1
-        lines_text.append(" ".join(out_tokens))
-
-    return "\n".join(lines_text).strip()
+    # Convert to bytes
+    from io import BytesIO
+    img_buffer = BytesIO()
+    cropped.save(img_buffer, format='PNG')
+    return img_buffer.getvalue()
 
 def spinMouse() -> None:
     """
@@ -451,14 +732,26 @@ def spinMouse() -> None:
         time.sleep(0.1)
 
 if __name__ == "__main__":
-    # POC: read page, ask AI for answer, and act on it
-    time.sleep(3)
+    # Check for reset flag
+    reset_flag = get_reset_flag()
+    if reset_flag:
+        print("Reset flag detected: Button images will be re-captured when needed.")
+        # Clear existing button images for reset
+        buttons_dir = os.path.join(os.path.dirname(__file__), "buttons")
+        if os.path.exists(buttons_dir):
+            shutil.rmtree(buttons_dir)
+            print("Cleared existing button images for reset.")
+
+    print("Starting autoTest. Button images will be captured when first needed.")
+    # Prompt once at startup to capture the greyed-out Check button
+    _ = get_check_greyed_out_path()
+
+    # POC: capture screenshot, ask AI for answer, and act on it
+    # time.sleep(3)
     while True:
         time.sleep(0.1)
-        page = get_page_content()
-        # replace any ‘a with __blank__
-        page = page.replace("‘a", "")
-        ans = get_answer_with_ai(page)
+        image_bytes = get_page_screenshot()
+        ans = get_answer_with_ai(image_bytes)
         print(ans.whyAnswerWasSelected)
         print(ans.answerType)
         if ans.answerType == "clickAnswerText" and ans.clickAnswerText:
