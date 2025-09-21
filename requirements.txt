@@ -4,3 +4,4 @@ easyocr
 python-dotenv
 instructor
 pydantic
+rapidfuzz

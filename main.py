@@ -14,6 +14,7 @@ import time
 import tkinter as tk
 import numpy as np
 from pynput import keyboard
+from rapidfuzz import fuzz
 
 pyautogui.FAILSAFE = True
 
@@ -49,6 +50,34 @@ except ImportError:
 def _normalize_text(s: str, case_sensitive: bool) -> str:
     text = " ".join(s.split())
     return text if case_sensitive else text.lower()
+
+
+def _token_matches(word: str, token: str) -> bool:
+    """Return True if OCR word matches search token using fuzzy match for tokens > 3 chars.
+    For tokens with length <= 3, require exact match to avoid over-matching symbols/short words.
+    """
+    if len(token) <= 3:
+        return word == token
+    return fuzz.ratio(word, token) >= 85
+
+
+def safe_write(text: str) -> None:
+    """Type text, manually emitting '<' with Shift+',' to avoid layout issues.
+
+    Falls back to normal write for all other characters to keep behavior simple.
+    """
+    for ch in text:
+        if ch == '<':
+            try:
+                pyautogui.keyDown('shift')
+                pyautogui.press(',')
+            finally:
+                try:
+                    pyautogui.keyUp('shift')
+                except Exception:
+                    pass
+        else:
+            pyautogui.write(ch)
 
 
 class ButtonCapture:
@@ -332,7 +361,7 @@ def clickText(
     text: str,
     region: Optional[Tuple[int, int, int, int]] = None,
     case_sensitive: bool = False,
-    bottom_fraction: float = 0.25,
+    bottom_fraction: float = 1,
 ) -> bool:
     """
     OCR the screen to find the lowest occurrence of `text` in the bottom region and click it.
@@ -425,6 +454,7 @@ def clickText(
         img_height = region_height if region_height else gray.height
     bottom_start = int(img_height * (1 - bottom_fraction))
 
+    # First pass: strict token equality
     for start in range(n):
         if norm_words[start] != search_tokens[0]:
             continue
@@ -449,6 +479,33 @@ def clickText(
             rel_bottom = bottom
         if rel_bottom >= bottom_start:
             candidates.append((bottom, left, top, right, bottom))
+
+    # Second pass: fuzzy token match (only if strict failed)
+    if not candidates:
+        for start in range(n):
+            if not _token_matches(norm_words[start], search_tokens[0]):
+                continue
+            end = start
+            matched = True
+            for t_idx in range(1, m):
+                idx = start + t_idx
+                if idx >= n or not _token_matches(norm_words[idx], search_tokens[t_idx]):
+                    matched = False
+                    break
+                end = idx
+            if not matched:
+                continue
+
+            left = min(entries[i]["left"] for i in range(start, end + 1))
+            top = min(entries[i]["top"] for i in range(start, end + 1))
+            right = max(entries[i]["left"] + entries[i]["width"] for i in range(start, end + 1))
+            bottom = max(entries[i]["top"] + entries[i]["height"] for i in range(start, end + 1))
+
+            rel_bottom = bottom
+            if region is not None:
+                rel_bottom = bottom
+            if rel_bottom >= bottom_start:
+                candidates.append((bottom, left, top, right, bottom))
 
     if not candidates:
         return False
@@ -523,14 +580,55 @@ def get_check_greyed_out_path() -> Optional[str]:
     """Get the path to the greyed-out check button image, capturing it if needed."""
     return ensure_button_image("check_greyed_out")
 
+def get_back_path() -> Optional[str]:
+    """Get the path to the back button image, capturing it if needed."""
+    return ensure_button_image("back")
+
+def get_forward_path() -> Optional[str]:
+    """Get the path to the forward button image, capturing it if needed."""
+    return ensure_button_image("forward")
+
+def reset_question_with_back_forward() -> bool:
+    """
+    Reset the question by clicking back then forward buttons.
+    Returns True if successful, False if buttons not found.
+    """
+    back_path = get_back_path()
+    forward_path = get_forward_path()
+
+    if not back_path or not forward_path:
+        print("Back or forward button not available - cannot reset question")
+        return False
+
+    # Click back button
+    back_clicked = clickImage(back_path)
+    if not back_clicked:
+        print("Failed to click back button")
+        return False
+
+    time.sleep(0.5)
+
+    # Click forward button
+    forward_clicked = clickImage(forward_path)
+    if not forward_clicked:
+        print("Failed to click forward button")
+        return False
+
+    print("Successfully reset question with back/forward buttons")
+    time.sleep(1)
+    return True
+
 def click_continue_while_exists(path: Optional[str]) -> bool:
     """
     Click the continue button once every 0.75s until the greyed-out Check appears.
     If path is None, assume no continue button is available.
     """
+    
     if path is None:
         print("No continue button available (button not found)")
         return False
+    # move mouse to center of screen
+    pyautogui.moveTo(pyautogui.size()[0] / 2, pyautogui.size()[1] / 2)
 
     check_grey_path = get_check_greyed_out_path()
     is_at_least_one_continue_found = False
@@ -549,18 +647,48 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
             print("Clicked continue")
         else:
             print("No continue found (will retry)")
-
+        # move mouse to center of screen
+        pyautogui.moveTo(pyautogui.size()[0] / 2, pyautogui.size()[1] / 2)
         time.sleep(0.75)
 
     return is_at_least_one_continue_found
 
-def answer_text_question_and_continue(answer: str) -> bool:
+def answer_text_question_and_continue(answer: str, howAnsweredQuestionShouldLook: str, tries: int = 0) -> bool:
     """
     Answer the given text question and click the continue button.
     """
     ok = clickText(answer, bottom_fraction=0.25)
-    print("Clicked answer" if ok else "Answer not found")
-    
+    print("Clicked answer" if ok else "Answer not found; will type it")
+    if not ok:
+        try:
+            safe_write(answer)
+            time.sleep(0.1)
+            ok = True
+        except Exception:
+            pass
+    time.sleep(0.1)
+    # Verify with mini model before clicking check
+    verify_image = get_page_screenshot(True)
+    looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
+    if not looks_right:
+        print(f"Verifier: answer looks wrong; attempting to reset question and retry (try {tries + 1}/1)")
+        if tries >= 1:
+            print("Max retries reached - pausing for manual fix")
+            spinMouse()
+            input("press enter to continue...")
+            time.sleep(1)
+            return False
+        if reset_question_with_back_forward():
+            # Retry the entire function once
+            print("Retrying answer entry after reset...")
+            return answer_text_question_and_continue(answer, howAnsweredQuestionShouldLook, tries + 1)
+        else:
+            print("Could not reset question - pausing for manual fix")
+            spinMouse()
+            input("press enter to continue...")
+            time.sleep(1)
+            return False
+
     check_path = get_check_path()
     if check_path:
         ok = clickImage(check_path)
@@ -589,11 +717,11 @@ from pydantic import BaseModel
 
 # Define what you want
 class Answer(BaseModel):
-    answerType: Literal['clickAnswerText', 'putInOrder', "cannotAnswer"]
+    answerType: Literal['singleAnswer', 'putInOrder', "cannotAnswer"]
+    howAnsweredQuestionShouldLook: str
     orderedAnswers: list[str] | None
-    clickAnswerText: str | None
+    singleAnswer: str | None
     cannotAnswerReason: str | None
-    whyAnswerWasSelected: str | None
 
 examples = [
     {
@@ -630,13 +758,22 @@ A paragraph text and a button
 ]
 
 # Extract it from natural language
-client = instructor.from_provider("openai/gpt-4.1-mini")
+
+# client = instructor.from_provider("gemini/gemini-2.5-flash")
+client = instructor.from_provider("openai/gpt-4.1")
+# Secondary lightweight verifier client and schema
+# client_mini = instructor.from_provider("gemini/gemini-2.5-flash-lite")
+client_mini = instructor.from_provider("openai/gpt-4.1-mini")
+
+class Verification(BaseModel):
+    reason: str | None
+    enteredAsExpected: bool
 
 def get_answer_with_ai(image_bytes: bytes) -> Answer:
     """
     Get the answer to the question shown in the image with AI.
     """
-    # return Answer(answerType="clickAnswerText", clickAnswerText="test")
+    # return Answer(answerType="singleAnswer", singleAnswer="test")
     print("Getting answer with AI for image")
 
     # Convert image bytes to base64
@@ -647,9 +784,8 @@ def get_answer_with_ai(image_bytes: bytes) -> Answer:
         f"Question:\n{ex['question']}\nAnswer: {ex['answer']}" for ex in examples
     ])
     system_prompt = (
-        "You are able to analyze images of questions and determine the correct answers. You need to look at the image provided and answer questions that either require clicking the correct answer. If providing a single answer, include the exact text for the answer as it appears on the screen, using the clickAnswerText field with no added punctuation or text formatting. If an answer is INCORRECT, do NOT include it in orderedAnswers. If only a single answer is correct, use clickAnswerText, not putInOrder. If the task is to put several correct answers in the right order, use the putInOrder type and include the exact text for each answer as it appears on the screen, with no added punctuation or text formatting. Include a short explanation of why you selected the answer you did.\n\nExamples:\n" + examples_str
+        "You are able to analyze images of questions and determine the correct answers. You need to look at the image provided and answer questions that either require clicking the correct answer. If providing a single answer, include the exact text for the answer as it appears on the screen, using the singleAnswer field with no added punctuation or text formatting. If an answer is INCORRECT, do NOT include it in orderedAnswers. If only a single answer is correct, use singleAnswer, not orderedAnswers. If the task is to put several correct answers in the right order, use the orderedAnswers type and include the exact text for each answer as it appears on the screen, with no added punctuation or text formatting. After providing the answer, say how you expect the page to look after the system has entered the answer.  This will help with verification that the system actually selected your answers properly.\n\nExamples:\n" + examples_str
     )
-
     return client.chat.completions.create(
         response_model=Answer,
         messages=[
@@ -664,14 +800,96 @@ def get_answer_with_ai(image_bytes: bytes) -> Answer:
         ],
     )
 
-def click_answers_in_order(answers: list[str]) -> bool:
+def verify_answer_with_ai(image_bytes: bytes, howAnsweredQuestionShouldLook: str) -> bool:
+    """
+    Ask a smaller model if the chosen answer looks right.
+    Returns True if it looks right; False otherwise.
+    """
+    try:
+        print(f"Verifying answer with AI: {howAnsweredQuestionShouldLook}")
+        image_base64 = base64.b64encode(image_bytes).decode('utf-8')
+        system_prompt = (
+            "Your job is simply to verify that input worked correctly.  Given what the user was trying to enter into the form, say whether it was entered correctly or not. "
+            "An incorrect answer that follows what the user was trying to enter is STILL considered correct."
+            "A correct answer that does not follow what the user was trying to enter is still considered incorrect."
+        )
+        res = client_mini.chat.completions.create(
+            response_model=Verification,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Here's how the screenshot should look: {howAnsweredQuestionShouldLook} Does it appear exactly as I expected?"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}},
+                    ],
+                },
+            ],
+        )
+        if not getattr(res, "enteredAsExpected", False):
+            reason = getattr(res, "reason", "unknown reason")
+            print(f"Verifier: answer looks wrong: {reason}")
+            return False
+        reason = getattr(res, "reason", "unknown reason")
+        print(f"Verifier: answer looks right: {reason}")
+        return True
+    except Exception:
+        return False
+
+    
+
+def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: str, tries: int = 0) -> bool:
     """
     Click the answers in the order they are given.
     """
-    for answer in answers:
-        ok = clickText(answer, bottom_fraction=0.25)
-        print("Clicked answer" if ok else "Answer not found")
-    
+    if not answers:
+        return False
+
+    # Try to click the first; if not found, fall back to typing all with Tabs
+    first_clicked = clickText(answers[0], bottom_fraction=0.25)
+    print("Clicked answer" if first_clicked else "Answer not found; will type answers with Tabs")
+
+    if not first_clicked:
+        try:
+            safe_write(answers[0])
+            time.sleep(0.1)
+            for answer in answers[1:]:
+                pyautogui.press('tab')
+                time.sleep(0.05)
+                safe_write(answer)
+                time.sleep(0.1)
+            ok = True
+        except Exception:
+            ok = False
+    else:
+        ok = True
+        for answer in answers[1:]:
+            clicked = clickText(answer, bottom_fraction=0.25)
+            print("Clicked answer" if clicked else "Answer not found")
+            ok = ok and clicked
+    time.sleep(0.1)
+    # Verify with mini model before clicking check
+    verify_image = get_page_screenshot(True)
+    looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
+    if not looks_right:
+        print(f"Verifier: ordered answers look wrong; attempting to reset question and retry (try {tries + 1}/1)")
+        if tries >= 1:
+            print("Max retries reached - pausing for manual fix")
+            spinMouse()
+            input("press enter to continue...")
+            time.sleep(1)
+            return False
+        if reset_question_with_back_forward():
+            # Retry the entire function once
+            print("Retrying ordered answer entry after reset...")
+            return click_answers_in_order(answers, howAnsweredQuestionShouldLook, tries + 1)
+        else:
+            print("Could not reset question - pausing for manual fix")
+            spinMouse()
+            input("press enter to continue...")
+            time.sleep(1)
+            return False
+
     check_path = get_check_path()
     if check_path:
         ok = clickImage(check_path)
@@ -694,7 +912,7 @@ def click_answers_in_order(answers: list[str]) -> bool:
     return ok
     
 
-def get_page_screenshot() -> bytes:
+def get_page_screenshot(for_verifier: bool = False) -> bytes:
     """
     Get a screenshot of the current page as bytes.
     Excludes left and right 25% margins to avoid sidebar interference.
@@ -708,7 +926,10 @@ def get_page_screenshot() -> bytes:
     center_width = width - left_margin - right_margin
 
     top_cut = int(height * 0.17)
-    bottom_cut = int(height * 0.90)
+    if for_verifier:
+        bottom_cut = int(height * 0.85)
+    else:
+        bottom_cut = int(height * 0.90)
     cropped = screenshot.crop((left_margin, top_cut, left_margin + center_width, bottom_cut))
 
     # Convert to bytes
@@ -752,18 +973,18 @@ if __name__ == "__main__":
         time.sleep(0.1)
         image_bytes = get_page_screenshot()
         ans = get_answer_with_ai(image_bytes)
-        print(ans.whyAnswerWasSelected)
+        print(f"Answer: {ans}")
         print(ans.answerType)
-        if ans.answerType == "clickAnswerText" and ans.clickAnswerText:
-            print(f"Clicking answer: {ans.clickAnswerText}")
-            if not answer_text_question_and_continue(ans.clickAnswerText):
+        if ans.answerType == "singleAnswer" and ans.singleAnswer:
+            print(f"Clicking answer: {ans.singleAnswer}")
+            if not answer_text_question_and_continue(ans.singleAnswer, ans.howAnsweredQuestionShouldLook):
                 spinMouse()
                 input("press enter to continue...")
                 time.sleep(1)
         elif ans.answerType == "putInOrder" and ans.orderedAnswers:
             # click the answers in the order they are given
             print(f"Clicking answers in order: {ans.orderedAnswers}")
-            if not click_answers_in_order(ans.orderedAnswers):
+            if not click_answers_in_order(ans.orderedAnswers, ans.howAnsweredQuestionShouldLook):
                 spinMouse()
                 input("press enter to continue...")
                 time.sleep(1)
