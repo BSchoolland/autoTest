@@ -16,6 +16,9 @@ import numpy as np
 from pynput import keyboard
 from rapidfuzz import fuzz
 
+# Import visual CLI functions
+from commandLineVisuals import CLI, ProgressSpinner, print_colored_text
+
 pyautogui.FAILSAFE = True
 
 """
@@ -32,9 +35,9 @@ Usage:
 The system uses a highlighting overlay similar to the region selector to help you click on the correct buttons.
 
 OCR Improvements:
-- All OCR operations now exclude the left and right 25% of the screen by default
+- All OCR operations now use only the right half of the screen by default
 - This prevents interference from sidebars, menus, and other edge UI elements
-- For AI analysis, screenshots also exclude side margins to focus on main content
+- For AI analysis, screenshots also use only the right half to focus on main content
 """
 
 # EasyOCR fallback (optional)
@@ -367,15 +370,14 @@ def clickText(
     OCR the screen to find the lowest occurrence of `text` in the bottom region and click it.
     Uses Tesseract for longer text and EasyOCR as a fallback for short/symbol text.
 
-    By default, excludes the left and right 25% of the screen to avoid sidebar interference.
+    By default, uses only the right half of the screen.
     """
-    # If no region specified, use center 50% of screen (avoiding left/right 25%)
+    # If no region specified, use right half of screen (50% to 100%)
     if region is None:
         screen_width, screen_height = pyautogui.size()
-        left_margin = int(screen_width * 0.25)
-        right_margin = int(screen_width * 0.25)
-        center_width = screen_width - left_margin - right_margin
-        region = (left_margin, 0, center_width, screen_height)
+        left_margin = int(screen_width * 0.5)
+        right_half_width = screen_width - left_margin
+        region = (left_margin, 0, right_half_width, screen_height)
 
     screenshot = pyautogui.screenshot(region=region)
     gray = screenshot.convert("L")
@@ -597,13 +599,13 @@ def reset_question_with_back_forward() -> bool:
     forward_path = get_forward_path()
 
     if not back_path or not forward_path:
-        print("Back or forward button not available - cannot reset question")
+        CLI.print_error("Back or forward button not available - cannot reset question")
         return False
 
     # Click back button
     back_clicked = clickImage(back_path)
     if not back_clicked:
-        print("Failed to click back button")
+        CLI.print_error("Failed to click back button")
         return False
 
     time.sleep(0.5)
@@ -611,10 +613,10 @@ def reset_question_with_back_forward() -> bool:
     # Click forward button
     forward_clicked = clickImage(forward_path)
     if not forward_clicked:
-        print("Failed to click forward button")
+        CLI.print_error("Failed to click forward button")
         return False
 
-    print("Successfully reset question with back/forward buttons")
+    CLI.print_success("Successfully reset question with back/forward buttons")
     time.sleep(1)
     return True
 
@@ -623,20 +625,25 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
     Click the continue button once every 0.75s until the greyed-out Check appears.
     If path is None, assume no continue button is available.
     """
-    
+
     if path is None:
-        print("No continue button available (button not found)")
+        CLI.print_warning("No continue button available (button not found)")
         return False
-    # move mouse to center of screen
-    pyautogui.moveTo(pyautogui.size()[0] / 2, pyautogui.size()[1] / 2)
+    # move mouse to center of right half of screen
+    screen_width, screen_height = pyautogui.size()
+    right_half_center_x = int(screen_width * 0.75)  # Center of right half (50%-100%)
+    pyautogui.moveTo(right_half_center_x, screen_height / 2)
 
     check_grey_path = get_check_greyed_out_path()
     is_at_least_one_continue_found = False
 
     while True:
         try:
-            if check_grey_path and pyautogui.locateOnScreen(check_grey_path) is not None:
-                print("Detected greyed-out Check; stopping continue clicks")
+            # Search only in right half of screen
+            screen_width, screen_height = pyautogui.size()
+            right_half_region = (int(screen_width * 0.5), 0, int(screen_width * 0.5), screen_height)
+            if check_grey_path and pyautogui.locateOnScreen(check_grey_path, region=right_half_region) is not None:
+                CLI.print_success("Detected greyed-out Check; stopping continue clicks")
                 break
         except Exception:
             pass
@@ -644,11 +651,13 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
         clicked = clickImage(path)
         if clicked:
             is_at_least_one_continue_found = True
-            print("Clicked continue")
+            CLI.print_info("Continue button clicked")
         else:
-            print("No continue found (will retry)")
-        # move mouse to center of screen
-        pyautogui.moveTo(pyautogui.size()[0] / 2, pyautogui.size()[1] / 2)
+            CLI.print_warning("Continue button not found (will retry)")
+        # move mouse to center of right half of screen
+        screen_width, screen_height = pyautogui.size()
+        right_half_center_x = int(screen_width * 0.75)  # Center of right half (50%-100%)
+        pyautogui.moveTo(right_half_center_x, screen_height / 2)
         time.sleep(0.75)
 
     return is_at_least_one_continue_found
@@ -658,7 +667,10 @@ def answer_text_question_and_continue(answer: str, howAnsweredQuestionShouldLook
     Answer the given text question and click the continue button.
     """
     ok = clickText(answer, bottom_fraction=0.25)
-    print("Clicked answer" if ok else "Answer not found; will type it")
+    if ok:
+        CLI.print_success("Answer found and clicked")
+    else:
+        CLI.print_warning("Answer not found - will type it instead")
     if not ok:
         try:
             safe_write(answer)
@@ -671,19 +683,19 @@ def answer_text_question_and_continue(answer: str, howAnsweredQuestionShouldLook
     verify_image = get_page_screenshot(True)
     looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
     if not looks_right:
-        print(f"Verifier: answer looks wrong; attempting to reset question and retry (try {tries + 1}/1)")
+        CLI.print_warning(f"Answer verification failed - attempting to reset question and retry (try {tries + 1}/1)")
         if tries >= 1:
-            print("Max retries reached - pausing for manual fix")
+            CLI.print_error("Max retries reached - pausing for manual fix")
             spinMouse()
             input("press enter to continue...")
             time.sleep(1)
             return False
         if reset_question_with_back_forward():
             # Retry the entire function once
-            print("Retrying answer entry after reset...")
+            CLI.print_info("Retrying answer entry after reset...")
             return answer_text_question_and_continue(answer, howAnsweredQuestionShouldLook, tries + 1)
         else:
-            print("Could not reset question - pausing for manual fix")
+            CLI.print_error("Could not reset question - pausing for manual fix")
             spinMouse()
             input("press enter to continue...")
             time.sleep(1)
@@ -692,22 +704,31 @@ def answer_text_question_and_continue(answer: str, howAnsweredQuestionShouldLook
     check_path = get_check_path()
     if check_path:
         ok = clickImage(check_path)
-        print("Clicked check" if ok else "Check not found")
+        if ok:
+            CLI.print_success("Check button clicked successfully")
+        else:
+            CLI.print_error("Check button not found")
     else:
-        print("Check button not available (skipped)")
+        CLI.print_warning("Check button not available (skipped)")
         ok = False
-    
+
     continue_green_path = get_continue_green_path()
     if continue_green_path:
         ok = clickImage(continue_green_path)
-        print("Clicked continue green" if ok else "Continue green not found")
+        if ok:
+            CLI.print_success("Continue green button clicked successfully")
+        else:
+            CLI.print_error("Continue green button not found")
     else:
-        print("Continue green button not available (skipped)")
+        CLI.print_warning("Continue green button not available (skipped)")
         ok = False
-    
+
     # continue via green button until check is greyed
     ok2 = click_continue_while_exists(get_continue_green_path())
-    print("Clicked continue" if ok2 else "Continue not found, no problem though!")
+    if ok2:
+        CLI.print_success("Continue button clicked successfully")
+    else:
+        CLI.print_info("Continue button not found, no problem though!")
     return ok
 
 
@@ -773,9 +794,6 @@ def get_answer_with_ai(image_bytes: bytes) -> Answer:
     """
     Get the answer to the question shown in the image with AI.
     """
-    # return Answer(answerType="singleAnswer", singleAnswer="test")
-    print("Getting answer with AI for image")
-
     # Convert image bytes to base64
     image_base64 = base64.b64encode(image_bytes).decode('utf-8')
 
@@ -806,7 +824,6 @@ def verify_answer_with_ai(image_bytes: bytes, howAnsweredQuestionShouldLook: str
     Returns True if it looks right; False otherwise.
     """
     try:
-        print(f"Verifying answer with AI: {howAnsweredQuestionShouldLook}")
         image_base64 = base64.b64encode(image_bytes).decode('utf-8')
         system_prompt = (
             "Your job is simply to verify that input worked correctly.  Given what the user was trying to enter into the form, say whether it was entered correctly or not. "
@@ -828,10 +845,10 @@ def verify_answer_with_ai(image_bytes: bytes, howAnsweredQuestionShouldLook: str
         )
         if not getattr(res, "enteredAsExpected", False):
             reason = getattr(res, "reason", "unknown reason")
-            print(f"Verifier: answer looks wrong: {reason}")
+            CLI.print_error(f"Answer verification failed: {reason}")
             return False
         reason = getattr(res, "reason", "unknown reason")
-        print(f"Verifier: answer looks right: {reason}")
+        CLI.print_success(f"Answer verification passed: {reason}")
         return True
     except Exception:
         return False
@@ -847,7 +864,10 @@ def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: st
 
     # Try to click the first; if not found, fall back to typing all with Tabs
     first_clicked = clickText(answers[0], bottom_fraction=0.25)
-    print("Clicked answer" if first_clicked else "Answer not found; will type answers with Tabs")
+    if first_clicked:
+        CLI.print_success(f"First answer found and clicked: {answers[0]}")
+    else:
+        CLI.print_warning(f"First answer not found - will type all answers with Tabs: {answers[0]}")
 
     if not first_clicked:
         try:
@@ -865,26 +885,29 @@ def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: st
         ok = True
         for answer in answers[1:]:
             clicked = clickText(answer, bottom_fraction=0.25)
-            print("Clicked answer" if clicked else "Answer not found")
+            if clicked:
+                CLI.print_success(f"Answer clicked: {answer}")
+            else:
+                CLI.print_warning(f"Answer not found: {answer}")
             ok = ok and clicked
     time.sleep(0.1)
     # Verify with mini model before clicking check
     verify_image = get_page_screenshot(True)
     looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
     if not looks_right:
-        print(f"Verifier: ordered answers look wrong; attempting to reset question and retry (try {tries + 1}/1)")
+        CLI.print_warning(f"Ordered answers verification failed - attempting to reset question and retry (try {tries + 1}/1)")
         if tries >= 1:
-            print("Max retries reached - pausing for manual fix")
+            CLI.print_error("Max retries reached - pausing for manual fix")
             spinMouse()
             input("press enter to continue...")
             time.sleep(1)
             return False
         if reset_question_with_back_forward():
             # Retry the entire function once
-            print("Retrying ordered answer entry after reset...")
+            CLI.print_info("Retrying ordered answer entry after reset...")
             return click_answers_in_order(answers, howAnsweredQuestionShouldLook, tries + 1)
         else:
-            print("Could not reset question - pausing for manual fix")
+            CLI.print_error("Could not reset question - pausing for manual fix")
             spinMouse()
             input("press enter to continue...")
             time.sleep(1)
@@ -893,44 +916,52 @@ def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: st
     check_path = get_check_path()
     if check_path:
         ok = clickImage(check_path)
-        print("Clicked check" if ok else "Check not found")
+        if ok:
+            CLI.print_success("Check button clicked successfully")
+        else:
+            CLI.print_error("Check button not found")
     else:
-        print("Check button not available (skipped)")
+        CLI.print_warning("Check button not available (skipped)")
         ok = False
-    
+
     continue_green_path = get_continue_green_path()
     if continue_green_path:
         ok = clickImage(continue_green_path)
-        print("Clicked continue green" if ok else "Continue green not found")
+        if ok:
+            CLI.print_success("Continue green button clicked successfully")
+        else:
+            CLI.print_error("Continue green button not found")
     else:
-        print("Continue green button not available (skipped)")
+        CLI.print_warning("Continue green button not available (skipped)")
         ok = False
-    
+
     # continue via green button until check is greyed
     ok2 = click_continue_while_exists(get_continue_green_path())
-    print("Clicked continue" if ok2 else "Continue not found, no problem though!")
+    if ok2:
+        CLI.print_success("Continue button clicked successfully")
+    else:
+        CLI.print_info("Continue button not found, no problem though!")
     return ok
     
 
 def get_page_screenshot(for_verifier: bool = False) -> bytes:
     """
     Get a screenshot of the current page as bytes.
-    Excludes left and right 25% margins to avoid sidebar interference.
+    Uses only the right half of the screen.
     """
     screenshot = pyautogui.screenshot()
     width, height = screenshot.size
 
-    # Exclude left and right 25% margins
-    left_margin = int(width * 0.25)
-    right_margin = int(width * 0.25)
-    center_width = width - left_margin - right_margin
+    # Use right half of screen (50% to 100%)
+    left_margin = int(width * 0.5)
+    right_half_width = width - left_margin
 
     top_cut = int(height * 0.17)
     if for_verifier:
         bottom_cut = int(height * 0.85)
     else:
         bottom_cut = int(height * 0.90)
-    cropped = screenshot.crop((left_margin, top_cut, left_margin + center_width, bottom_cut))
+    cropped = screenshot.crop((left_margin, top_cut, left_margin + right_half_width, bottom_cut))
 
     # Convert to bytes
     from io import BytesIO
@@ -956,37 +987,43 @@ if __name__ == "__main__":
     # Check for reset flag
     reset_flag = get_reset_flag()
     if reset_flag:
-        print("Reset flag detected: Button images will be re-captured when needed.")
+        CLI.print_warning("Reset flag detected: Button images will be re-captured when needed")
         # Clear existing button images for reset
         buttons_dir = os.path.join(os.path.dirname(__file__), "buttons")
         if os.path.exists(buttons_dir):
             shutil.rmtree(buttons_dir)
-            print("Cleared existing button images for reset.")
+            CLI.print_info("Cleared existing button images for reset")
 
-    print("Starting autoTest. Button images will be captured when first needed.")
-    # Prompt once at startup to capture the greyed-out Check button
-    _ = get_check_greyed_out_path()
+    # Main processing loop
+    CLI.print_startup_banner()
 
-    # POC: capture screenshot, ask AI for answer, and act on it
-    # time.sleep(3)
     while True:
         time.sleep(0.1)
         image_bytes = get_page_screenshot()
-        ans = get_answer_with_ai(image_bytes)
-        print(f"Answer: {ans}")
-        print(ans.answerType)
+
+        # Show AI processing with spinner
+        with ProgressSpinner("Analyzing question with AI"):
+            ans = get_answer_with_ai(image_bytes)
+
+        # Display AI results with visual flair
+        CLI.print_separator()
+        CLI.print_ai_result(ans.answerType, str(ans))
+        CLI.print_separator()
+
         if ans.answerType == "singleAnswer" and ans.singleAnswer:
-            print(f"Clicking answer: {ans.singleAnswer}")
+            CLI.print_action(f"Processing single answer: {ans.singleAnswer}")
             if not answer_text_question_and_continue(ans.singleAnswer, ans.howAnsweredQuestionShouldLook):
+                CLI.print_warning("Failed to process answer - manual intervention required")
                 spinMouse()
                 input("press enter to continue...")
                 time.sleep(1)
         elif ans.answerType == "putInOrder" and ans.orderedAnswers:
             # click the answers in the order they are given
-            print(f"Clicking answers in order: {ans.orderedAnswers}")
+            CLI.print_action(f"Processing {len(ans.orderedAnswers)} ordered answers")
             if not click_answers_in_order(ans.orderedAnswers, ans.howAnsweredQuestionShouldLook):
+                CLI.print_warning("Failed to process ordered answers - manual intervention required")
                 spinMouse()
                 input("press enter to continue...")
                 time.sleep(1)
         else:
-            print("cannotAnswer:", ans.cannotAnswerReason)
+            CLI.print_warning(f"Cannot answer question: {ans.cannotAnswerReason}")
