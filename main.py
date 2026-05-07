@@ -20,6 +20,8 @@ from rapidfuzz import fuzz
 from commandLineVisuals import CLI, ProgressSpinner, print_colored_text
 
 pyautogui.FAILSAFE = True
+upscaled = False
+last_failure_reason: Optional[str] = None
 
 """
 On-Demand Button Image Capture System
@@ -544,6 +546,9 @@ def clickImage(
     - region: optional (left, top, width, height)
     - confidence: optional float in [0,1]; requires OpenCV if provided
     """
+    # if upscaled, scale down the page
+    global upscaled
+    
     time.sleep(0.3)
     try:
         if confidence is None:
@@ -629,6 +634,7 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
     if path is None:
         CLI.print_warning("No continue button available (button not found)")
         return False
+    start_mouse_position = pyautogui.position()
     # move mouse to center of right half of screen
     screen_width, screen_height = pyautogui.size()
     right_half_center_x = int(screen_width * 0.75)  # Center of right half (50%-100%)
@@ -636,6 +642,7 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
 
     check_grey_path = get_check_greyed_out_path()
     is_at_least_one_continue_found = False
+    # record current mouse position
 
     while True:
         try:
@@ -653,7 +660,13 @@ def click_continue_while_exists(path: Optional[str]) -> bool:
             is_at_least_one_continue_found = True
             CLI.print_info("Continue button clicked")
         else:
-            CLI.print_warning("Continue button not found (will retry)")
+            # move mouse to start mouse position
+            pyautogui.moveTo(start_mouse_position)
+            # click
+            CLI.print_info("Clicking mouse where blue continue button should be")
+            pyautogui.click()
+
+
         # move mouse to center of right half of screen
         screen_width, screen_height = pyautogui.size()
         right_half_center_x = int(screen_width * 0.75)  # Center of right half (50%-100%)
@@ -683,23 +696,8 @@ def answer_text_question_and_continue(answer: str, howAnsweredQuestionShouldLook
     verify_image = get_page_screenshot(True)
     looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
     if not looks_right:
-        CLI.print_warning(f"Answer verification failed - attempting to reset question and retry (try {tries + 1}/1)")
-        if tries >= 1:
-            CLI.print_error("Max retries reached - pausing for manual fix")
-            spinMouse()
-            input("press enter to continue...")
-            time.sleep(1)
-            return False
-        if reset_question_with_back_forward():
-            # Retry the entire function once
-            CLI.print_info("Retrying answer entry after reset...")
-            return answer_text_question_and_continue(answer, howAnsweredQuestionShouldLook, tries + 1)
-        else:
-            CLI.print_error("Could not reset question - pausing for manual fix")
-            spinMouse()
-            input("press enter to continue...")
-            time.sleep(1)
-            return False
+        CLI.print_warning("Answer verification failed")
+        return False
 
     check_path = get_check_path()
     if check_path:
@@ -790,7 +788,7 @@ class Verification(BaseModel):
     reason: str | None
     enteredAsExpected: bool
 
-def get_answer_with_ai(image_bytes: bytes) -> Answer:
+def get_answer_with_ai(image_bytes: bytes, should_scale_up: bool = False, prior_failure_note: str | None = None) -> Answer:
     """
     Get the answer to the question shown in the image with AI.
     """
@@ -804,16 +802,20 @@ def get_answer_with_ai(image_bytes: bytes) -> Answer:
     system_prompt = (
         "You are able to analyze images of questions and determine the correct answers. You need to look at the image provided and answer questions that either require clicking the correct answer. If providing a single answer, include the exact text for the answer as it appears on the screen, using the singleAnswer field with no added punctuation or text formatting. If an answer is INCORRECT, do NOT include it in orderedAnswers. If only a single answer is correct, use singleAnswer, not orderedAnswers. If the task is to put several correct answers in the right order, use the orderedAnswers type and include the exact text for each answer as it appears on the screen, with no added punctuation or text formatting. After providing the answer, say how you expect the page to look after the system has entered the answer.  This will help with verification that the system actually selected your answers properly.\n\nExamples:\n" + examples_str
     )
+    user_content = [
+        {"type": "text", "text": "Analyze this image and answer the question shown:"},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}},
+    ]
+    if prior_failure_note:
+        user_content.insert(0, {"type": "text", "text": f"Last time we failed because: {prior_failure_note}"})
+
     return client.chat.completions.create(
         response_model=Answer,
         messages=[
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
-                "content": [
-                    {"type": "text", "text": "Analyze this image and answer the question shown:"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}}
-                ]
+                "content": user_content
             }
         ],
     )
@@ -823,12 +825,43 @@ def verify_answer_with_ai(image_bytes: bytes, howAnsweredQuestionShouldLook: str
     Ask a smaller model if the chosen answer looks right.
     Returns True if it looks right; False otherwise.
     """
+    global upscaled
+    if upscaled:
+        CLI.print_info("Scaling down the page for verification")
+        pyautogui.keyDown('ctrl')
+        pyautogui.press('-')
+        try:
+            pyautogui.keyUp('ctrl')
+        except Exception:
+            pass
+        time.sleep(0.1)
+        upscaled = False
+    # First check if the check button is visible - if not, answers weren't entered properly
+    global last_failure_reason
+    check_path = get_check_path()
+    if not check_path:
+        CLI.print_error("Check button not available - cannot verify answer")
+        last_failure_reason = "not enough answers were provided in the answer array to fully complete the question"
+        return False
+
+    # Check if check button is visible on screen
+    try:
+        screen_width, screen_height = pyautogui.size()
+        right_half_region = (int(screen_width * 0.5), 0, int(screen_width * 0.5), screen_height)
+        pt = pyautogui.locateCenterOnScreen(check_path, region=right_half_region)
+        if not pt:
+            CLI.print_error("Check button not visible on screen - not all answers entered")
+            last_failure_reason = "not enough answers were provided in the answer array to fully complete the question"
+            return False
+    except Exception:
+        CLI.print_error("Check button not visible on screen - not all answers entered")
+        last_failure_reason = "not enough answers were provided in the answer array to fully complete the question"
+        return False
+
     try:
         image_base64 = base64.b64encode(image_bytes).decode('utf-8')
         system_prompt = (
             "Your job is simply to verify that input worked correctly.  Given what the user was trying to enter into the form, say whether it was entered correctly or not. "
-            "An incorrect answer that follows what the user was trying to enter is STILL considered correct."
-            "A correct answer that does not follow what the user was trying to enter is still considered incorrect."
         )
         res = client_mini.chat.completions.create(
             response_model=Verification,
@@ -846,11 +879,14 @@ def verify_answer_with_ai(image_bytes: bytes, howAnsweredQuestionShouldLook: str
         if not getattr(res, "enteredAsExpected", False):
             reason = getattr(res, "reason", "unknown reason")
             CLI.print_error(f"Answer verification failed: {reason}")
+            last_failure_reason = reason
             return False
         reason = getattr(res, "reason", "unknown reason")
         CLI.print_success(f"Answer verification passed: {reason}")
+        last_failure_reason = None
         return True
     except Exception:
+        last_failure_reason = "unknown error verifying answer"
         return False
 
     
@@ -861,7 +897,6 @@ def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: st
     """
     if not answers:
         return False
-
     # Try to click the first; if not found, fall back to typing all with Tabs
     first_clicked = clickText(answers[0], bottom_fraction=0.25)
     if first_clicked:
@@ -890,28 +925,13 @@ def click_answers_in_order(answers: list[str], howAnsweredQuestionShouldLook: st
             else:
                 CLI.print_warning(f"Answer not found: {answer}")
             ok = ok and clicked
-    time.sleep(0.1)
+    time.sleep(0.25)
     # Verify with mini model before clicking check
     verify_image = get_page_screenshot(True)
     looks_right = verify_answer_with_ai(verify_image, howAnsweredQuestionShouldLook)
     if not looks_right:
-        CLI.print_warning(f"Ordered answers verification failed - attempting to reset question and retry (try {tries + 1}/1)")
-        if tries >= 1:
-            CLI.print_error("Max retries reached - pausing for manual fix")
-            spinMouse()
-            input("press enter to continue...")
-            time.sleep(1)
-            return False
-        if reset_question_with_back_forward():
-            # Retry the entire function once
-            CLI.print_info("Retrying ordered answer entry after reset...")
-            return click_answers_in_order(answers, howAnsweredQuestionShouldLook, tries + 1)
-        else:
-            CLI.print_error("Could not reset question - pausing for manual fix")
-            spinMouse()
-            input("press enter to continue...")
-            time.sleep(1)
-            return False
+        CLI.print_warning("Ordered answers verification failed")
+        return False
 
     check_path = get_check_path()
     if check_path:
@@ -958,7 +978,7 @@ def get_page_screenshot(for_verifier: bool = False) -> bytes:
 
     top_cut = int(height * 0.17)
     if for_verifier:
-        bottom_cut = int(height * 0.85)
+        bottom_cut = int(height * 0.80)
     else:
         bottom_cut = int(height * 0.90)
     cropped = screenshot.crop((left_margin, top_cut, left_margin + right_half_width, bottom_cut))
@@ -999,31 +1019,59 @@ if __name__ == "__main__":
 
     while True:
         time.sleep(0.1)
-        image_bytes = get_page_screenshot()
 
-        # Show AI processing with spinner
-        with ProgressSpinner("Analyzing question with AI"):
-            ans = get_answer_with_ai(image_bytes)
+        success = False
+        max_retries = 1  # number of retries after the first attempt
+        for attempt in range(max_retries + 1):
+            # On retries, zoom in slightly to help OCR/AI
+            if attempt > 0:
+                try:
+                    if not upscaled: # upscale is not default because it might cut off the bottom of the question
+                        CLI.print_info("Zooming in to help OCR/AI.")
+                        pyautogui.keyDown('ctrl')
+                        pyautogui.press('+')
+                        try:
+                            pyautogui.keyUp('ctrl')
+                        except Exception:
+                            pass
+                        time.sleep(0.1)
+                        upscaled = True
+                except Exception:
+                    pass
 
-        # Display AI results with visual flair
-        CLI.print_separator()
-        CLI.print_ai_result(ans.answerType, str(ans))
-        CLI.print_separator()
+            image_bytes = get_page_screenshot()
 
-        if ans.answerType == "singleAnswer" and ans.singleAnswer:
-            CLI.print_action(f"Processing single answer: {ans.singleAnswer}")
-            if not answer_text_question_and_continue(ans.singleAnswer, ans.howAnsweredQuestionShouldLook):
-                CLI.print_warning("Failed to process answer - manual intervention required")
-                spinMouse()
-                input("press enter to continue...")
-                time.sleep(1)
-        elif ans.answerType == "putInOrder" and ans.orderedAnswers:
-            # click the answers in the order they are given
-            CLI.print_action(f"Processing {len(ans.orderedAnswers)} ordered answers")
-            if not click_answers_in_order(ans.orderedAnswers, ans.howAnsweredQuestionShouldLook):
-                CLI.print_warning("Failed to process ordered answers - manual intervention required")
-                spinMouse()
-                input("press enter to continue...")
-                time.sleep(1)
-        else:
-            CLI.print_warning(f"Cannot answer question: {ans.cannotAnswerReason}")
+            # Show AI processing with spinner per attempt
+            with ProgressSpinner("Analyzing question with AI"):
+                ans = get_answer_with_ai(image_bytes, should_scale_up=False, prior_failure_note=last_failure_reason)
+
+            # Display AI results with visual flair
+            CLI.print_separator()
+            CLI.print_ai_result(ans.answerType, str(ans))
+            CLI.print_separator()
+
+            if ans.answerType == "singleAnswer" and ans.singleAnswer:
+                CLI.print_action(f"Processing single answer: {ans.singleAnswer}")
+                success = answer_text_question_and_continue(ans.singleAnswer, ans.howAnsweredQuestionShouldLook)
+            elif ans.answerType == "putInOrder" and ans.orderedAnswers:
+                CLI.print_action(f"Processing {len(ans.orderedAnswers)} ordered answers")
+                success = click_answers_in_order(ans.orderedAnswers, ans.howAnsweredQuestionShouldLook)
+            else:
+                CLI.print_warning(f"Cannot answer question: {ans.cannotAnswerReason}")
+                success = False
+
+            if success:
+                break
+
+            # If failed and retries remain, try to reset and then re-attempt with a fresh AI call
+            if attempt < max_retries:
+                CLI.print_warning(f"Attempt {attempt + 1} failed - resetting question and retrying...")
+                if not reset_question_with_back_forward():
+                    CLI.print_error("Could not reset question - aborting retries")
+                    break
+
+        if not success:
+            CLI.print_warning("Failed to process after retries - manual intervention required")
+            spinMouse()
+            input("press enter to continue...")
+            time.sleep(1)
